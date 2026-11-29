@@ -1,0 +1,406 @@
+// Prøver Samtalebroa for Android i en emulator, mot en lokal nettapp og lokal database.
+// Kjøres fra webapp/ (der Playwright er installert): node scripts/skall-emulator.mjs <apk> [utgivelse]
+// Med «utgivelse» prøves appen slik den lastes ned: mot samtalebroa.no, med vanlig tid og uten innlogging.
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+
+const PKG = "no.samtalebroa.app";
+const BASE = "http://127.0.0.1:3000";
+const MAILPIT = "http://127.0.0.1:54324";
+const OUT = "../diagnostic";
+const apk = process.argv[2];
+const release = process.argv[3] === "utgivelse";
+mkdirSync(OUT, { recursive: true });
+
+// Ingen kommando til emulatoren får henge: da stopper testen med beskjed i stedet for å gå tom for tid.
+const adb = (...args) => execFileSync("adb", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: (args[0] === "install" ? 180000 : 60000) * SLOW }).trim();
+// Uten maskinvareakselerasjon går emulatoren mye saktere. TREG ganger opp ventetidene (for eksempel TREG=8).
+const SLOW = Math.max(1, Number(process.env.TREG ?? 1));
+// Hvor mye fortere tiden går i testbygget (samme tall som appen ble bygget med).
+const SPEED = Math.max(1, Number(process.env.TIME_SPEED ?? 20));
+// Uten nett fra emulatoren kan ikke den ferdige appen vise samtalebroa.no. Da prøves bare det appen gjør selv.
+const OFFLINE = process.env.UTEN_NETT === "1";
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const step = (text) => console.log(`\n== ${text}`);
+let shots = 0;
+const shot = (name) => {
+  try {
+    writeFileSync(`${OUT}/${String(++shots).padStart(2, "0")}-${name}.png`, execFileSync("adb", ["exec-out", "screencap", "-p"], { maxBuffer: 64 * 1024 * 1024, timeout: 30000 * SLOW }));
+  } catch (failed) {
+    console.log("Skjermbilde mislyktes:", failed.message);
+  }
+};
+
+/** Vinduene appen legger over andre apper har hvert sitt navn. */
+const overlay = (title) => adb("shell", "dumpsys", "window", "windows").includes(title);
+async function until(what, check, seconds = 30) {
+  const end = Date.now() + seconds * 1000 * SLOW;
+  for (;;) {
+    if (await check()) return;
+    if (Date.now() > end) throw new Error(`Ventet forgjeves på: ${what}`);
+    await sleep(500);
+  }
+}
+
+/** Skjermens innhold slik Android beskriver det. */
+function screen() {
+  for (let i = 0; i < 8; i++) {
+    try {
+      adb("shell", "uiautomator", "dump", "/sdcard/window.xml");
+      return adb("shell", "cat", "/sdcard/window.xml");
+    } catch {
+      // Skjermen var i bevegelse. Prøv igjen.
+    }
+  }
+  throw new Error("Fikk ikke lest skjermen");
+}
+function tapText(text) {
+  const xml = screen();
+  const node = [...xml.matchAll(/<node [^>]*>/g)].map((m) => m[0]).find((n) => n.includes(`text="${text}"`));
+  if (!node) throw new Error(`Fant ikke «${text}» på skjermen:\n${xml.slice(0, 3000)}`);
+  const [x1, y1, x2, y2] = /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node).slice(1).map(Number);
+  adb("shell", "input", "tap", String((x1 + x2) >> 1), String((y1 + y2) >> 1));
+}
+/**
+ * Appen skriver selv hvor knappene i PIN-skjermen og øvepausen ligger, og hva PIN-skjermen sier.
+ * `uiautomator dump` kan ikke brukes der: det slår av tilgjengelighetstjenester mens det leser, og da forsvinner vinduene.
+ */
+const notes = () => adb("logcat", "-d", "-s", "SamtalebroaTest:I").split("\n").map((line) => line.replace(/^.*SamtalebroaTest: /, ""));
+const lastNote = (prefix) => notes().filter((line) => line.startsWith(`${prefix} `)).pop()?.slice(prefix.length + 1);
+function tapMark(name) {
+  const at = lastNote(name);
+  if (!at) throw new Error(`Appen har ikke sagt hvor «${name}» ligger`);
+  const [x, y] = at.split(" ");
+  adb("shell", "input", "tap", x, y);
+}
+async function typePin(pin) {
+  await sleep(1500);
+  for (let restart = 0; ; restart++) {
+    let ok = true;
+    for (let i = 0; i < pin.length && ok; i++) {
+      // Appen sier fra for hvert tall den tar imot. Et trykk som ikke kom fram, gjentas.
+      let count = null;
+      for (let attempt = 0; count === null; attempt++) {
+        const before = notes().length;
+        tapMark(`tast-${pin[i]}`);
+        for (let wait = 0; wait < 8 && count === null; wait++) {
+          await sleep(250);
+          const said = notes().slice(before).filter((line) => line.startsWith("pin-tall "));
+          if (said.length) count = Number(said[0].slice(9));
+        }
+        if (count === null) {
+          if (focus().includes("Not Responding")) adb("shell", "am", "broadcast", "-a", "android.intent.action.CLOSE_SYSTEM_DIALOGS");
+          if (attempt >= 6) throw new Error(`Tallet ${pin[i]} ble ikke tatt imot`);
+        }
+      }
+      // Ble skjermen tegnet på nytt underveis, stemmer ikke antallet. Da tømmes feltet, og koden tastes forfra.
+      if (count !== i + 1) {
+        ok = false;
+        for (let n = 0; n < count; n++) {
+          tapMark("tast-slett");
+          await sleep(300);
+        }
+      }
+    }
+    if (ok) return;
+    if (restart >= 3) throw new Error("PIN-skjermen ble tegnet på nytt gang på gang");
+    await sleep(1000);
+  }
+}
+const focus = () => adb("shell", "dumpsys", "window", "displays").split("\n").filter((line) => line.includes("mCurrentFocus") || line.includes("mFocusedApp")).join(" ");
+
+async function main() {
+  step("Installerer appen og slår på tilgangen");
+  try {
+    adb("uninstall", PKG);
+  } catch {
+    // Appen var ikke installert.
+  }
+  console.log(adb("install", apk));
+  if (!release) {
+    adb("reverse", "tcp:3000", "tcp:3000");
+    adb("reverse", "tcp:54321", "tcp:54321");
+  }
+  // En nystartet emulator kan henge seg et øyeblikk og legge en systemdialog («… isn't responding») over appen.
+  // Slike dialoger skjules, og testen venter til startskjermen svarer.
+  adb("shell", "settings", "put", "global", "hide_error_dialogs", "1");
+  adb("shell", "am", "broadcast", "-a", "android.intent.action.CLOSE_SYSTEM_DIALOGS");
+  await until("at emulatoren er rolig", () => !focus().includes("Not Responding"), 120);
+  adb("logcat", "-b", "all", "-c");
+  // Appen får lov til å installere sin egen oppdatering, slik en voksen ellers tillater første gang.
+  if (!release) adb("shell", "appops", "set", PKG, "REQUEST_INSTALL_PACKAGES", "allow");
+  adb("shell", "settings", "put", "secure", "enabled_accessibility_services", `${PKG}/${PKG}.Guard`);
+  adb("shell", "settings", "put", "secure", "accessibility_enabled", "1");
+
+  step("Første start: den voksne velger PIN-kode");
+  adb("shell", "am", "start", "-W", "-n", `${PKG}/.Main`);
+  await until("PIN-skjermen", () => lastNote("pin-tittel") === "Velg en PIN-kode for voksne" && Boolean(lastNote("tast-1")));
+  shot("velg-pin");
+  await typePin("1234");
+  await until("gjenta koden", () => lastNote("pin-tittel") === "Tast koden en gang til");
+  await typePin("1234");
+  await until("de voksnes side", () => screen().includes("Samtalebroa på dette nettbrettet"));
+  const adult = screen();
+  if (!adult.includes("Tilgangen er slått på")) throw new Error("De voksnes side sier ikke at tilgangen er på");
+  if (!adult.includes("Ingen innstillinger er hentet ennå")) throw new Error("De voksnes side skulle si at ingen innstillinger er hentet");
+  shot("voksen");
+  tapText("Ferdig");
+  if (release && !OFFLINE) {
+    step("Appen viser samtalebroa.no");
+    await until("innloggingssiden på samtalebroa.no", () => screen().includes("Logg inn"), 60);
+    shot("nettappen");
+  }
+
+  // Skjermlesingen over slo av tjenesten et øyeblikk. Den skal komme tilbake av seg selv.
+  await until("at tjenesten er på igjen", () => lastNote("tjeneste") === "på");
+
+  step("PIN-sperren: appens side i Android-innstillingene krever kode når fristen er ute");
+  // Koden ble nettopp tastet, så innstillingene er åpne en stund: 5 minutter, eller 15 sekunder i testbygget.
+  await sleep(release ? 305000 : 300000 / SPEED + 2000);
+  adb("shell", "am", "start", "-a", "android.settings.APPLICATION_DETAILS_SETTINGS", "-d", `package:${PKG}`);
+  await until("låsen over appens side", () => overlay("Samtalebroa lås"));
+  shot("las");
+  await sleep(600);
+  tapMark("pin-avbryt");
+  await until("at låsen forsvinner", () => !overlay("Samtalebroa lås"));
+  await sleep(2500);
+  if (overlay("Samtalebroa lås")) throw new Error("Låsen kom tilbake over startskjermen");
+  if (focus().includes("com.android.settings")) throw new Error(`«Tilbake» skulle føre til startskjermen, ikke bli i innstillingene: ${focus()}`);
+  // Avinstallering er også sperret.
+  adb("shell", "am", "start", "-a", "android.intent.action.DELETE", "-d", `package:${PKG}`);
+  await until("låsen over avinstalleringen", () => overlay("Samtalebroa lås"));
+  shot("las-avinstaller");
+  // Feil kode slipper ikke gjennom. Riktig kode gjør det.
+  await typePin("9999");
+  await until("beskjed om feil kode", () => lastNote("pin-melding") === "Feil kode.");
+  if (!overlay("Samtalebroa lås")) throw new Error("Feil kode åpnet låsen");
+  await typePin("1234");
+  await until("at riktig kode åpner", () => !overlay("Samtalebroa lås"));
+  adb("shell", "input", "keyevent", "4");
+  adb("shell", "input", "keyevent", "3");
+  if (!adb("shell", "pm", "list", "packages", PKG).includes(PKG)) throw new Error("Appen ble borte");
+  if (release) {
+    const crashed = adb("logcat", "-d", "-b", "crash");
+    if (crashed.includes(PKG)) throw new Error(`Appen krasjet:\n${crashed}`);
+    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen og sperre mot sletting.");
+    return;
+  }
+
+  step("Den voksne logger inn i appen");
+  adb("shell", "am", "start", "-W", "-n", `${PKG}/.Main`);
+  // Playwright trengs bare når nettappen inni appen skal styres, ikke når den ferdige appen prøves alene.
+  const { _android: android } = await import("playwright");
+  const [device] = await android.devices();
+  const view = await device.webView({ pkg: PKG });
+  const page = await view.page();
+  const pages = () => page.context().pages();
+  page.setDefaultTimeout(20000);
+  const email = `skall-${Date.now()}@example.com`;
+  const password = "riktig-hest-batteri";
+  await page.goto(`${BASE}/opprett-profil/`);
+  await page.getByLabel("Navnet ditt").fill("Kari Forelder");
+  await page.getByLabel("E-post").fill(email);
+  await page.getByLabel("Passord").fill(password);
+  await page.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Opprett profil" }).click();
+  await page.waitForURL(/sjekk-e-post/);
+  // Lenken i e-posten åpnes utenfor appen, slik den gjør på et ekte nettbrett.
+  let link = "";
+  await until("e-posten", async () => {
+    const list = await (await fetch(`${MAILPIT}/api/v1/search?query=${encodeURIComponent(`to:${email}`)}`)).json();
+    if (!list.messages?.length) return false;
+    const full = await (await fetch(`${MAILPIT}/api/v1/message/${list.messages[0].ID}`)).json();
+    link = (/https?:\/\/[^\s"'<>)\]]+\/auth\/v1\/verify[^\s"'<>)\]]+/.exec(full.Text ?? full.HTML) ?? [""])[0].replace(/&amp;/g, "&");
+    return Boolean(link);
+  });
+  await fetch(link, { redirect: "manual" });
+  await page.goto(`${BASE}/logg-inn/`);
+  await page.getByLabel("E-post").fill(email);
+  await page.getByLabel("Passord").fill(password);
+  await page.getByRole("button", { name: "Logg inn" }).click();
+  await page.waitForURL(/velg-rolle/);
+  shot("innlogget");
+
+  step("Øvepausen stilles inn: hvert 5. minutt, 2 oppgaver, varsel 2 minutter før (tiden går 20 ganger fortere i testbygget)");
+  await page.evaluate(() => {
+    localStorage.setItem("samtalebroa-jubel", JSON.stringify({ confetti: false, sound: false }));
+    localStorage.setItem("samtalebroa-oppsett", JSON.stringify({ tablet: { on: true, minutes: 5, tasks: 2, warn: 2, snooze: true, quietFrom: "", quietTo: "" } }));
+  });
+  await page.goto(`${BASE}/barn/`);
+  await page.getByRole("heading", { name: /^Hei/ }).waitFor();
+  if ((await page.evaluate(() => window.SamtalebroaSkall.versjon())) === "") throw new Error("Appen oppga ingen versjon");
+  // Barnet gjør noe annet på nettbrettet.
+  adb("shell", "input", "keyevent", "3");
+
+  step("Forvarselet kommer, og så øvepausen");
+  await until("forvarselet", () => overlay("Samtalebroa varsel"), 25);
+  shot("varsel");
+  await until("øvepausen", () => overlay("Samtalebroa øvepause"), 15);
+  // Android bruker et øyeblikk på å ta bort vinduet etter at appen har bedt om det.
+  await until("at forvarselet forsvinner når øvepausen kommer", () => !overlay("Samtalebroa varsel"), 5);
+  const pausePage = async () => {
+    let found;
+    await until("øvepausens side", () => (found = pages().find((p) => p.url().includes("ovepause=1"))) !== undefined);
+    found.setDefaultTimeout(20000);
+    return found;
+  };
+  let pause = await pausePage();
+  await pause.getByRole("heading", { name: "Først øving. Så er du ferdig." }).waitFor();
+  await pause.getByText("2 oppgaver. Velg en øvelse.").waitFor();
+  shot("ovepause");
+
+  step("Barnet ber om fem minutter til: øvepausen går bort og kommer tilbake, uten nytt tilbud");
+  await pause.getByRole("button", { name: "Vent 5 minutter" }).click();
+  await until("at øvepausen går bort", () => !overlay("Samtalebroa øvepause"));
+  await until("at øvepausen kommer tilbake", () => overlay("Samtalebroa øvepause"), 30);
+  pause = await pausePage();
+  await pause.getByRole("heading", { name: "Først øving. Så er du ferdig." }).waitFor();
+  if (await pause.getByRole("button", { name: "Vent 5 minutter" }).count()) throw new Error("Barnet fikk utsette to ganger");
+
+  step("Tilbakeknappen og hjemknappen fører ikke ut av øvepausen");
+  adb("shell", "input", "keyevent", "4");
+  adb("shell", "input", "keyevent", "3");
+  await sleep(1500);
+  if (!overlay("Samtalebroa øvepause")) throw new Error("Øvepausen forsvant av tilbake- eller hjemknappen");
+
+  step("Barnet gjør oppgavene, og øvepausen slipper av seg selv");
+  await pause.getByRole("link", { name: "Sorter" }).click();
+  await pause.getByRole("heading", { name: "Hvor hører den hjemme?" }).waitFor();
+  for (let i = 0; i < 2; i++) {
+    await until(`oppgave ${i + 1}`, async () => (await pause.locator(".dot.done").count()) === i);
+    const right = await pause.locator(".sort-word").getAttribute("data-right");
+    await pause.locator(`.basket[data-basket="${right}"]`).click();
+    if (i === 0) shot("oppgave");
+    await until(`at oppgave ${i + 1} er klart`, async () => (await pause.locator(".dot.done").count()) === i + 1 || (await pause.getByText("Nå er øvingen ferdig.").count()) > 0);
+  }
+  await pause.getByText("Nå er øvingen ferdig.").waitFor();
+  shot("ferdig");
+  await until("at øvepausen slipper", () => !overlay("Samtalebroa øvepause"), 15);
+
+  step("Neste øvepause: en voksen hopper over den med PIN-koden");
+  await until("neste øvepause", () => overlay("Samtalebroa øvepause"), 40);
+  await sleep(2500);
+  const before = notes().length;
+  tapMark("voksen-knapp");
+  await until("PIN-skjermen i øvepausen", () => notes().slice(before).includes("pin-tittel PIN-kode for voksne"));
+  shot("voksen-hopper-over");
+  await typePin("1234");
+  await until("at øvepausen går bort", () => !overlay("Samtalebroa øvepause"));
+
+  step("Appen melder fra om hvordan den har det");
+  adb("shell", "am", "start", "-W", "-n", `${PKG}/.Main`);
+  const state = await page.evaluate(() => JSON.parse(window.SamtalebroaSkall.tilstand()));
+  if (state.tilgang !== true || state.kode !== 1 || !(state.sistePause > 0)) throw new Error(`Uventet tilstand: ${JSON.stringify(state)}`);
+
+  step("Appen henter innstillingene selv, uten at noen åpner den");
+  // Først lang tid til neste øvepause, slik at den ikke kommer i veien.
+  const tablet = { on: true, minutes: 60, tasks: 2, warn: 2, snooze: true, quietFrom: "", quietTo: "" };
+  await page.evaluate((value) => localStorage.setItem("samtalebroa-oppsett", JSON.stringify({ tablet: value })), tablet);
+  await page.goto(`${BASE}/barn/`);
+  await page.getByRole("heading", { name: /^Hei/ }).waitFor();
+  // Så endres innstillingene uten at siden lastes på nytt, slik det er når en voksen endrer dem fra mobilen.
+  await page.evaluate((value) => localStorage.setItem("samtalebroa-oppsett", JSON.stringify({ tablet: { ...value, on: false, tasks: 3 } })), tablet);
+  await until("at appen henter innstillingene selv", () => notes().includes("innstillinger av oppgaver 3"), 90);
+
+  step("Ny versjon: appen sier fra og oppdaterer seg selv. Går ikke det uten en voksen, oppdaterer den voksne");
+  // Først nå finnes det en ny versjon. Tidligere i testen ville en oppdatering ha avbrutt de andre prøvene.
+  const next = readFileSync("../web/install/Samtalebroa-0.0-ny.apk");
+  writeFileSync("../web/install/versjon.json", JSON.stringify({ kode: 2, navn: "0.0-ny", fil: "Samtalebroa-0.0-ny.apk", sha256: createHash("sha256").update(next).digest("hex") }));
+  adb("shell", "input", "keyevent", "3");
+  adb("shell", "am", "start", "-W", "-n", `${PKG}/.Main`);
+  await until("at appen finner den nye versjonen", () => notes().includes("nyeste versjon 2"), 30);
+  await until("meldingen om ny versjon", () => (lastNote("melding:") ?? "").includes("Versjon 0.0-ny"), 30);
+  shot("ny-versjon");
+  // Barnet bruker noe annet. Da prøver appen å oppdatere seg selv, uten at noen trykker.
+  adb("shell", "input", "keyevent", "3");
+  const installed = () => adb("shell", "dumpsys", "package", PKG).includes("versionCode=2");
+  let alone = false;
+  await until("at appen prøver å oppdatere seg selv", () => (alone = installed()) || notes().some((line) => line.startsWith("oppdaterte selv, svar ") && !line.endsWith(" 0")), 150).catch(() => {});
+  console.log(alone ? "Appen oppdaterte seg selv uten at noen trykket." : `Appen kunne ikke oppdatere seg selv uten en voksen: ${notes().filter((line) => line.startsWith("oppdater")).slice(-3).join(" | ")}`);
+  let mark = notes().length;
+  if (!alone) {
+  adb("shell", "am", "start", "-W", "-n", `${PKG}/.Main`);
+  await sleep(1500);
+  mark = notes().length;
+  tapMark("melding");
+  await until("PIN-skjermen", () => notes().slice(mark).includes("pin-tittel PIN-kode for voksne"));
+  await typePin("1234");
+  await until("oppdateringsknappen", () => notes().slice(mark).some((line) => line.startsWith("oppdater-knapp ")));
+  await sleep(800);
+  shot("oppdater");
+  tapMark("oppdater-knapp");
+  await until("Androids spørsmål om oppdatering", () => notes().includes("oppdatering svar -1"), 60);
+  await sleep(1500);
+  shot("android-spor");
+  // Androids egen dialog: «Do you want to update this app?» med knappen UPDATE.
+  let pressed = false;
+  for (let i = 0; i < 6 && !pressed; i++) {
+    const node = [...screen().matchAll(/<node [^>]*>/g)].map((m) => m[0]).find((n) => /text="update"/i.test(n));
+    if (node) {
+      const [x1, y1, x2, y2] = /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node).slice(1).map(Number);
+      adb("shell", "input", "tap", String((x1 + x2) >> 1), String((y1 + y2) >> 1));
+      pressed = true;
+    } else await sleep(1000);
+  }
+  // Lar dialogen seg ikke lese, trykkes det der knappen ligger på denne skjermen.
+  if (!pressed) adb("shell", "input", "tap", "1851", "876");
+  }
+  await until("at den nye versjonen er installert", installed, 90);
+  if (!adb("shell", "dumpsys", "package", PKG).includes("versionName=0.0-ny")) throw new Error("Feil versjon etter oppdateringen");
+  // Tjenesten kommer i gang igjen av seg selv, og PIN-koden er der fortsatt.
+  mark = notes().length;
+  await until("at tjenesten er på etter oppdateringen", () => notes().slice(mark).includes("tjeneste på") || lastNote("tjeneste") === "på", 60);
+  if (!adb("shell", "settings", "get", "secure", "enabled_accessibility_services").includes(PKG)) throw new Error("Tilgangen ble slått av ved oppdateringen");
+  // Rett etter installasjonen kan Android trenge et øyeblikk før appen lar seg åpne.
+  mark = notes().length;
+  await until("at appen er oppdatert og uten melding", () => {
+    try {
+      adb("shell", "am", "start", "-W", "-n", `${PKG}/.Main`);
+    } catch {
+      return false;
+    }
+    return notes().slice(mark).includes("melding: ingen");
+  }, 60);
+  shot("oppdatert");
+
+  step("Ingen krasj");
+  const crashes = adb("logcat", "-d", "-b", "crash");
+  if (crashes.includes(PKG)) throw new Error(`Appen krasjet:\n${crashes}`);
+  await device.close().catch(() => {});
+  console.log("\nBESTÅTT: PIN-kode, sperre mot sletting, innlogging, forvarsel, øvepause, utsettelse, fullført runde, voksen-hopp, status, henting av innstillinger og oppdatering.");
+}
+
+main().then(
+  () => process.exit(0),
+  (failed) => {
+    console.error("\nFEILET:", failed);
+    shot("feil");
+    try {
+      const xml = screen();
+      console.log("Skjermen ved feilen:");
+      for (const node of xml.matchAll(/<node [^>]*>/g)) {
+        const text = /text="([^"]*)"/.exec(node[0])?.[1];
+        if (text) console.log(`  «${text}» ${/package="([^"]*)"/.exec(node[0])?.[1]} ${/bounds="([^"]*)"/.exec(node[0])?.[1]}`);
+      }
+      writeFileSync(`${OUT}/skjerm.xml`, xml);
+      writeFileSync(`${OUT}/vinduer.txt`, adb("shell", "dumpsys", "window", "windows"));
+    } catch {
+      // Uten skjerminnhold holder loggen.
+    }
+    try {
+      console.log("Appens egne notater:\n  " + notes().slice(-40).join("\n  "));
+      console.log(focus());
+      console.log(adb("shell", "dumpsys", "accessibility").split("\n").filter((line) => /Bound services|Enabled services|Binding services|Crashed services/i.test(line)).join("\n").slice(0, 1500));
+    } catch {
+      // Uten notater holder resten.
+    }
+    try {
+      writeFileSync(`${OUT}/logcat.txt`, adb("logcat", "-d", "-b", "all"));
+      console.log(adb("logcat", "-d", "-b", "crash"));
+    } catch {
+      // Loggen kunne ikke hentes.
+    }
+    process.exit(1);
+  },
+);
