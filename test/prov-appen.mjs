@@ -145,7 +145,8 @@ async function main() {
   if (!adult.includes("Tilgangen er slått på")) throw new Error("De voksnes side sier ikke at tilgangen er på");
   if (!adult.includes("Ingen innstillinger er hentet ennå")) throw new Error("De voksnes side skulle si at ingen innstillinger er hentet");
   shot("voksen");
-  tapText("Ferdig");
+  // «Ferdig» kan ligge under skjermkanten. Tilbakeknappen lukker siden på samme måte.
+  adb("shell", "input", "keyevent", "4");
   if (release && !OFFLINE) {
     step("Appen viser samtalebroa.no");
     await until("innloggingssiden på samtalebroa.no", () => screen().includes("Logg inn"), 60);
