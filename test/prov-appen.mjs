@@ -125,7 +125,7 @@ async function releaseExtras() {
   };
 
   step("Tilgangen er slått av: den voksne får en knapp til appens side i Android");
-  adb("shell", "settings", "put", "secure", "enabled_accessibility_services", "");
+  adb("shell", "settings", "delete", "secure", "enabled_accessibility_services");
   await sleep(3000);
   await openAdult();
   await until("knappen til appens side", () => Boolean(lastNote("appside-knapp")));
