@@ -119,7 +119,7 @@ async function releaseExtras() {
   const openAdult = async () => {
     // Loggen tømmes først: i en lang test kan systemloggen ha rullet rundt, og da stemmer ikke lenger posisjonene i den.
     adb("logcat", "-c");
-    adb("shell", "am", "start", "-W", "-n", `${PKG}/.Main`, "--ez", "voksen", "true");
+    adb("shell", "am", "start", "-W", "-a", "no.samtalebroa.app.VOKSEN", "-n", `${PKG}/.Main`);
     await until("PIN-skjermen", () => notes().includes("pin-tittel PIN-kode for voksne") && Boolean(lastNote("tast-1")), 40);
     await typePin("1234");
     await sleep(2000);
