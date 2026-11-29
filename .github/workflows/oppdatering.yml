@@ -1,0 +1,41 @@
+name: Prøv oppdatering av seg selv
+on:
+  push:
+    paths: ['apk-test/**', 'test/oppdatering.mjs', '.github/workflows/oppdatering.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oppdatering-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          profile: pixel_tablet
+          disable-animations: true
+          disk-size: 4096M
+          working-directory: test
+          script: node oppdatering.mjs ../apk-test
+      - run: npm init -y > /dev/null && npm install --silent sharp@0.34
+        if: always()
+        working-directory: test
+      - name: Skjermbilder i loggen
+        if: always()
+        working-directory: test
+        run: node bilder-i-logg.mjs || true

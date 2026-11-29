@@ -55,13 +55,6 @@ function screen() {
   }
   throw new Error("Fikk ikke lest skjermen");
 }
-function tapText(text) {
-  const xml = screen();
-  const node = [...xml.matchAll(/<node [^>]*>/g)].map((m) => m[0]).find((n) => n.includes(`text="${text}"`));
-  if (!node) throw new Error(`Fant ikke «${text}» på skjermen:\n${xml.slice(0, 3000)}`);
-  const [x1, y1, x2, y2] = /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node).slice(1).map(Number);
-  adb("shell", "input", "tap", String((x1 + x2) >> 1), String((y1 + y2) >> 1));
-}
 /**
  * Appen skriver selv hvor knappene i PIN-skjermen og øvepausen ligger, og hva PIN-skjermen sier.
  * `uiautomator dump` kan ikke brukes der: det slår av tilgjengelighetstjenester mens det leser, og da forsvinner vinduene.
@@ -109,6 +102,68 @@ async function typePin(pin) {
   }
 }
 const focus = () => adb("shell", "dumpsys", "window", "displays").split("\n").filter((line) => line.includes("mCurrentFocus") || line.includes("mFocusedApp")).join(" ");
+
+
+/** Trykker på knappen på skjermen med tekst som passer (for eksempel Androids egne dialoger). */
+function tapMatch(pattern) {
+  const nodes = [...screen().matchAll(/<node [^>]*>/g)].map((m) => m[0]);
+  const node = nodes.find((n) => pattern.test(/text="([^"]*)"/.exec(n)?.[1] ?? ""));
+  if (!node) throw new Error(`Fant ikke ${pattern} på skjermen: ${nodes.map((n) => /text="([^"]*)"/.exec(n)?.[1]).filter(Boolean).join(" | ").slice(0, 600)}`);
+  const [x1, y1, x2, y2] = /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node).slice(1).map(Number);
+  adb("shell", "input", "tap", String((x1 + x2) >> 1), String((y1 + y2) >> 1));
+}
+const adminActive = () => adb("shell", "dumpsys", "device_policy").includes("no.samtalebroa.app.Admin");
+
+/** Det som er nytt i 0.4: knappen til appens side i Android, og administratorbeskyttelse mot sletting. */
+async function releaseExtras() {
+  const openAdult = async () => {
+    const before = notes().length;
+    adb("shell", "am", "start", "-W", "-n", `${PKG}/.Main`, "--ez", "voksen", "true");
+    await until("PIN-skjermen", () => notes().slice(before).includes("pin-tittel PIN-kode for voksne"));
+    await typePin("1234");
+    await sleep(2000);
+  };
+
+  step("Tilgangen er slått av: den voksne får en knapp til appens side i Android");
+  adb("shell", "settings", "put", "secure", "enabled_accessibility_services", "");
+  await sleep(3000);
+  await openAdult();
+  await until("knappen til appens side", () => Boolean(lastNote("appside-knapp")));
+  shot("appside-knapp");
+  tapMark("appside-knapp");
+  await until("Androids side for appen", () => focus().includes("settings") || focus().includes("permissioncontroller"), 30);
+  shot("appens-side-i-android");
+  adb("shell", "input", "keyevent", "4");
+  adb("shell", "settings", "put", "secure", "enabled_accessibility_services", `${PKG}/${PKG}.Guard`);
+  await sleep(3000);
+
+  step("Administratorbeskyttelse: Android nekter å slette appen til en voksen slår den av");
+  await openAdult();
+  await until("knappen for beskyttelse", () => Boolean(lastNote("admin-knapp")));
+  shot("for-beskyttelse");
+  tapMark("admin-knapp");
+  await until("Androids side for administratorer", () => /activate/i.test(screen()), 30);
+  shot("admin-dialog");
+  tapMatch(/^activate/i);
+  await until("at appen er administrator", adminActive, 30);
+  let refused = "";
+  try {
+    refused = adb("shell", "pm", "uninstall", PKG);
+  } catch (failed) {
+    refused = String(failed.stdout ?? failed.message);
+  }
+  console.log(`Forsøk på å slette: ${refused.trim()}`);
+  if (!/DELETE_FAILED_DEVICE_POLICY_MANAGER/.test(refused) || !adb("shell", "pm", "list", "packages", PKG).includes(PKG)) {
+    throw new Error("Android skulle ha nektet å slette appen mens beskyttelsen var på");
+  }
+  // Tilbake på appens side kan den voksne slå beskyttelsen av igjen.
+  await sleep(2500);
+  shot("beskyttelse-pa");
+  await until("knappen igjen", () => Boolean(lastNote("admin-knapp")));
+  tapMark("admin-knapp");
+  await until("at beskyttelsen er av", () => !adminActive(), 30);
+  adb("shell", "input", "keyevent", "4");
+}
 
 async function main() {
   step("Installerer appen og slår på tilgangen");
@@ -184,7 +239,8 @@ async function main() {
   if (release) {
     const crashed = adb("logcat", "-d", "-b", "crash");
     if (crashed.includes(PKG)) throw new Error(`Appen krasjet:\n${crashed}`);
-    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen og sperre mot sletting.");
+    await releaseExtras();
+    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, knapp til appens side og administratorbeskyttelse mot sletting.");
     return;
   }
 
