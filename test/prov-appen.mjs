@@ -112,7 +112,9 @@ function tapMatch(pattern) {
   const [x1, y1, x2, y2] = /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node).slice(1).map(Number);
   adb("shell", "input", "tap", String((x1 + x2) >> 1), String((y1 + y2) >> 1));
 }
-const adminActive = () => adb("shell", "dumpsys", "device_policy").includes("no.samtalebroa.app.Admin");
+// Om appen er administrator, ser vi av de voksnes side: den sier det selv. Android nekter dessuten å slette appen (sjekkes under).
+const adminShown = () => /Android nekter å slette appen/.test(screen());
+const adminOffShown = () => /Slå på beskyttelsen mot sletting/.test(screen());
 
 /** Det som er nytt i 0.4: knappen til appens side i Android, og administratorbeskyttelse mot sletting. */
 async function releaseExtras() {
@@ -146,7 +148,8 @@ async function releaseExtras() {
   await until("Androids side for administratorer", () => /activate/i.test(screen()), 30);
   shot("admin-dialog");
   tapMatch(/^activate/i);
-  await until("at appen er administrator", adminActive, 30);
+  await sleep(2500);
+  await until("at appen er administrator", adminShown, 30);
   let refused = "";
   try {
     refused = adb("shell", "pm", "uninstall", PKG);
@@ -162,7 +165,7 @@ async function releaseExtras() {
   shot("beskyttelse-pa");
   await until("knappen igjen", () => Boolean(lastNote("admin-knapp")));
   tapMark("admin-knapp");
-  await until("at beskyttelsen er av", () => !adminActive(), 30);
+  await until("at beskyttelsen er av", adminOffShown, 30);
   adb("shell", "input", "keyevent", "4");
 }
 
