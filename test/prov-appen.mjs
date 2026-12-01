@@ -116,6 +116,82 @@ function tapMatch(pattern) {
 const adminShown = () => /Android nekter å slette appen/.test(screen());
 const adminOffShown = () => /Slå på beskyttelsen mot sletting/.test(screen());
 
+// En midlertidig prøvekonto (finnes bare mens appen prøves). Uten den hoppes «Vis på nettbrettet» over.
+let KONTO = null;
+try {
+  KONTO = JSON.parse(readFileSync("konto.json", "utf8"));
+} catch {
+  // Ingen konto: resten av prøven går som før.
+}
+const DATA = "https://xmyekznglhelfwturyml.supabase.co";
+const DATA_KEY = "sb_publishable_KeA72yEMO5uYGDZKlcrklw_YsawaKir";
+
+/** Midten av en rute på skjermen, funnet på klasse eller tekst. */
+function center(node) {
+  const [x1, y1, x2, y2] = /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node).slice(1).map(Number);
+  return [String((x1 + x2) >> 1), String((y1 + y2) >> 1)];
+}
+
+/** Nytt i 0.5: en voksen ber om at dagsplanen vises, og den kommer opp over det barnet holder på med. */
+async function showOnTablet() {
+  step("Vis på nettbrettet: nettbrettet logges inn og settes i barnevisning");
+  let fields = [];
+  await until("feltene for innlogging", () => {
+    fields = [...screen().matchAll(/<node [^>]*>/g)].map((m) => m[0]).filter((n) => n.includes('class="android.widget.EditText"'));
+    return fields.length >= 2;
+  }, 60);
+  adb("shell", "input", "tap", ...center(fields[0]));
+  await sleep(1500);
+  adb("shell", "input", "text", KONTO.epost);
+  await sleep(800);
+  // Tastaturet kan ha flyttet siden. Feltet for passord leses på nytt.
+  fields = [...screen().matchAll(/<node [^>]*>/g)].map((m) => m[0]).filter((n) => n.includes('class="android.widget.EditText"'));
+  adb("shell", "input", "tap", ...center(fields[1]));
+  await sleep(1500);
+  adb("shell", "input", "text", KONTO.passord);
+  await sleep(800);
+  adb("shell", "input", "keyevent", "66");
+  await until("valg av rolle", () => /Forelder/.test(screen()) && /Lærer/.test(screen()), 60);
+  shot("velg-rolle");
+  tapMatch(/^\W*Barn\s*$/);
+  // Barnesiden henter oppsettet, og appen får nøkkelen sin.
+  await until("at appen har fått nøkkelen", () => notes().includes("nøkkel lagret"), 90);
+  shot("barnevisning");
+  // Skjermlesingen over slo av tjenesten et øyeblikk. Den må være på før den voksne trykker.
+  await until("at tjenesten er på igjen", () => lastNote("tjeneste") === "på");
+
+  step("Vis på nettbrettet: barnet gjør noe annet, den voksne trykker, og dagsplanen kommer opp");
+  adb("shell", "input", "keyevent", "3");
+  await sleep(2000);
+  const call = async (path, body, token) => {
+    const answer = await fetch(DATA + path, {
+      method: "POST",
+      headers: { apikey: DATA_KEY, "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
+      body: JSON.stringify(body),
+    });
+    if (!answer.ok) throw new Error(path + " svarte " + answer.status + ": " + (await answer.text()).slice(0, 200));
+    return answer.json();
+  };
+  const { access_token: token } = await call("/auth/v1/token?grant_type=password", { email: KONTO.epost, password: KONTO.passord });
+  if ((await call("/rest/v1/rpc/unlock_adult", { pin: "1234", adult_role: "parent" }, token)) !== "ok") throw new Error("Den voksne ble ikke låst opp");
+  const mark = notes().length;
+  const id = await call("/rest/v1/rpc/send_nudge", { p_child: KONTO.barn, p_kind: "plan" }, token);
+  await until("dagsplanen over startskjermen", () => overlay("Samtalebroa dagsplan"), 60);
+  if (!notes().slice(mark).includes("dagsplan vises")) throw new Error("Appen sa ikke at dagsplanen vises");
+  await sleep(6000);
+  shot("dagsplan-over-andre-apper");
+  if (!(await call("/rest/v1/rpc/nudge_shown", { p_id: id }, token))) throw new Error("Den voksne fikk ikke vite at dagsplanen ble vist");
+  // Barnet lukker den selv.
+  tapMark("dagsplan-sett");
+  await until("at dagsplanen lukkes", () => !overlay("Samtalebroa dagsplan"));
+  if (!notes().slice(mark).includes("dagsplan lukket")) throw new Error("Appen sa ikke at dagsplanen ble lukket");
+  await sleep(1500);
+  // Uten ny forespørsel kommer den ikke igjen.
+  await sleep(25000);
+  if (overlay("Samtalebroa dagsplan")) throw new Error("Dagsplanen kom opp igjen uten at noen ba om det");
+  console.log("Vis på nettbrettet: bestått.");
+}
+
 /** Det som er nytt i 0.4: knappen til appens side i Android, og administratorbeskyttelse mot sletting. */
 async function releaseExtras() {
   const openAdult = async () => {
@@ -210,6 +286,7 @@ async function main() {
     step("Appen viser samtalebroa.no");
     await until("innloggingssiden på samtalebroa.no", () => screen().includes("Logg inn"), 60);
     shot("nettappen");
+    if (KONTO) await showOnTablet();
   }
 
   // Skjermlesingen over slo av tjenesten et øyeblikk. Den skal komme tilbake av seg selv.
