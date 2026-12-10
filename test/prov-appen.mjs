@@ -207,8 +207,23 @@ async function releaseExtras() {
   adb("shell", "settings", "delete", "secure", "enabled_accessibility_services");
   await sleep(3000);
   await openAdult();
-  await until("knappen til appens side", () => Boolean(lastNote("appside-knapp")));
-  shot("appside-knapp");
+  // Veiviseren (0.6): én ting mangler, og steget står med nummerert veiledning. Hjelpen for «Begrenset innstilling» er lukket.
+  let guide = screen();
+  if (!/1 ting mangler|2 ting mangler/.test(guide)) throw new Error("Veiviseren sa ikke at noe mangler");
+  if (!guide.includes("Steg 1: La appen vises over andre apper")) throw new Error("Veiviseren viste ikke steget for tilgang");
+  if (guide.includes("Åpne siden for Samtalebroa i Android")) throw new Error("Hjelpen skulle være lukket til den trengs");
+  shot("veiviser-steg-1");
+  // Den voksne prøver, men kommer tilbake uten at tilgangen er slått på: da åpnes hjelpen av seg selv.
+  await until("knappen for tilgang", () => Boolean(lastNote("tilgang-knapp")));
+  tapMark("tilgang-knapp");
+  await until("Androids side for tilgjengelighet", () => focus().includes("settings") || focus().includes("Settings"), 30);
+  adb("logcat", "-c");
+  adb("shell", "input", "keyevent", "4");
+  await until("knappen til appens side", () => Boolean(lastNote("appside-knapp")), 40);
+  guide = screen();
+  if (!guide.includes("Det ble ikke slått på")) throw new Error("Veiviseren sa ikke at forsøket ikke virket");
+  if (!guide.includes("Tillat begrensede innstillinger")) throw new Error("Hjelpen for begrenset innstilling ble ikke vist");
+  shot("veiviser-hjelp");
   tapMark("appside-knapp");
   await until("Androids side for appen", () => focus().includes("settings") || focus().includes("permissioncontroller"), 30);
   shot("appens-side-i-android");
@@ -218,6 +233,10 @@ async function releaseExtras() {
 
   step("Administratorbeskyttelse: Android nekter å slette appen til en voksen slår den av");
   await openAdult();
+  // Alt er klart for tilgangen. Beskyttelsen ligger under «Mer».
+  await until("knappen Mer", () => Boolean(lastNote("mer-knapp")));
+  if (!screen().includes("Tilgangen er slått på")) throw new Error("Veiviseren sa ikke at tilgangen er på");
+  tapMark("mer-knapp");
   await until("knappen for beskyttelse", () => Boolean(lastNote("admin-knapp")));
   shot("for-beskyttelse");
   tapMark("admin-knapp");
@@ -321,7 +340,7 @@ async function main() {
     const crashed = adb("logcat", "-d", "-b", "crash");
     if (crashed.includes(PKG)) throw new Error(`Appen krasjet:\n${crashed}`);
     await releaseExtras();
-    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, knapp til appens side og administratorbeskyttelse mot sletting.");
+    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, veiviseren med hjelp, knapp til appens side og administratorbeskyttelse mot sletting.");
     return;
   }
 
