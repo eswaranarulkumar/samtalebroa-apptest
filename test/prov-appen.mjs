@@ -236,8 +236,11 @@ async function releaseExtras() {
   // Alt er klart for tilgangen. Beskyttelsen ligger under «Mer».
   await until("knappen Mer", () => Boolean(lastNote("mer-knapp")));
   if (!screen().includes("Tilgangen er slått på")) throw new Error("Veiviseren sa ikke at tilgangen er på");
+  adb("logcat", "-c");
   tapMark("mer-knapp");
   await until("knappen for beskyttelse", () => Boolean(lastNote("admin-knapp")));
+  // Siden ruller ned til «Mer», og appen skriver da hvor knappen står etterpå.
+  await sleep(2000);
   shot("for-beskyttelse");
   tapMark("admin-knapp");
   await until("Androids side for administratorer", () => /activate/i.test(screen()), 30);
@@ -259,6 +262,7 @@ async function releaseExtras() {
   await sleep(2500);
   shot("beskyttelse-pa");
   await until("knappen igjen", () => Boolean(lastNote("admin-knapp")));
+  await sleep(1500);
   tapMark("admin-knapp");
   await until("at beskyttelsen er av", adminOffShown, 30);
   adb("shell", "input", "keyevent", "4");
