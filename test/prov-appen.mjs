@@ -113,8 +113,8 @@ function tapMatch(pattern) {
   adb("shell", "input", "tap", String((x1 + x2) >> 1), String((y1 + y2) >> 1));
 }
 // Om appen er administrator, ser vi av de voksnes side: den sier det selv. Android nekter dessuten å slette appen (sjekkes under).
-const adminShown = () => /Android nekter å slette appen/.test(screen());
-const adminOffShown = () => /Slå på beskyttelsen mot sletting/.test(screen());
+const adminShown = () => /Appen kan ikke slettes uten en voksen/.test(screen());
+const adminOffShown = () => /Appen kan slettes uten PIN-kode/.test(screen());
 
 // En midlertidig prøvekonto (finnes bare mens appen prøves). Uten den hoppes «Vis på nettbrettet» over.
 let KONTO = null;
@@ -209,7 +209,7 @@ async function releaseExtras() {
   await openAdult();
   // Veiviseren (0.6): én ting mangler, og steget står med nummerert veiledning. Hjelpen for «Begrenset innstilling» er lukket.
   let guide = screen();
-  if (!/1 ting mangler|2 ting mangler/.test(guide)) throw new Error("Veiviseren sa ikke at noe mangler");
+  if (!/\d ting mangler/.test(guide)) throw new Error("Veiviseren sa ikke at noe mangler");
   if (!guide.includes("Steg 1: La appen vises over andre apper")) throw new Error("Veiviseren viste ikke steget for tilgang");
   if (guide.includes("Åpne siden for Samtalebroa i Android")) throw new Error("Hjelpen skulle være lukket til den trengs");
   shot("veiviser-steg-1");
@@ -233,17 +233,14 @@ async function releaseExtras() {
 
   step("Administratorbeskyttelse: Android nekter å slette appen til en voksen slår den av");
   await openAdult();
-  // Alt er klart for tilgangen. Beskyttelsen ligger under «Mer».
-  await until("knappen Mer", () => Boolean(lastNote("mer-knapp")));
-  if (!screen().includes("Tilgangen er slått på")) throw new Error("Veiviseren sa ikke at tilgangen er på");
-  const [moreX, moreY] = lastNote("mer-knapp").split(" ");
-  adb("logcat", "-c");
-  adb("shell", "input", "tap", moreX, moreY);
-  await until("knappen for beskyttelse", () => Boolean(lastNote("admin-knapp")));
-  // Siden ruller ned til «Mer», og appen skriver da hvor knappen står etterpå.
-  await sleep(2000);
+  // Tilgangen er på, så veiviseren viser neste steg: beskyttelsen mot sletting.
+  await until("knappen for beskyttelse", () => Boolean(lastNote("beskytt-knapp")));
+  const second = screen();
+  if (!second.includes("Tilgangen er slått på")) throw new Error("Veiviseren sa ikke at tilgangen er på");
+  if (!second.includes("Steg 2: Beskytt appen mot sletting")) throw new Error("Veiviseren viste ikke steget for beskyttelse");
+  if (!second.includes("Appen kan slettes uten PIN-kode")) throw new Error("Veiviseren sa ikke at appen kan slettes");
   shot("for-beskyttelse");
-  tapMark("admin-knapp");
+  tapMark("beskytt-knapp");
   await until("Androids side for administratorer", () => /activate/i.test(screen()), 30);
   shot("admin-dialog");
   tapMatch(/^activate/i);
@@ -262,8 +259,13 @@ async function releaseExtras() {
   // Tilbake på appens side kan den voksne slå beskyttelsen av igjen.
   await sleep(2500);
   shot("beskyttelse-pa");
+  // Beskyttelsen slås av igjen under «Mer».
+  await until("knappen Mer", () => Boolean(lastNote("mer-knapp")));
+  const [moreX, moreY] = lastNote("mer-knapp").split(" ");
+  adb("logcat", "-c");
+  adb("shell", "input", "tap", moreX, moreY);
   await until("knappen igjen", () => Boolean(lastNote("admin-knapp")));
-  await sleep(1500);
+  await sleep(2000);
   tapMark("admin-knapp");
   await until("at beskyttelsen er av", adminOffShown, 30);
   adb("shell", "input", "keyevent", "4");
