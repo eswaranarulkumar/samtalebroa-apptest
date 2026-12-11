@@ -114,7 +114,7 @@ function tapMatch(pattern) {
 }
 // Om appen er administrator, ser vi av de voksnes side: den sier det selv. Android nekter dessuten å slette appen (sjekkes under).
 const adminShown = () => /Appen kan ikke slettes uten en voksen/.test(screen());
-const adminOffShown = () => /Appen kan slettes uten PIN-kode/.test(screen());
+const adminOffShown = () => /Slå på beskyttelsen mot sletting|Appen kan slettes uten PIN-kode/.test(screen());
 
 // En midlertidig prøvekonto (finnes bare mens appen prøves). Uten den hoppes «Vis på nettbrettet» over.
 let KONTO = null;
