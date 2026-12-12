@@ -264,11 +264,23 @@ async function releaseExtras() {
   const [moreX, moreY] = lastNote("mer-knapp").split(" ");
   adb("logcat", "-c");
   adb("shell", "input", "tap", moreX, moreY);
-  await until("knappen igjen", () => Boolean(lastNote("admin-knapp")));
-  await sleep(2000);
-  tapMark("admin-knapp");
-  await until("at beskyttelsen er av", adminOffShown, 30);
-  adb("shell", "input", "keyevent", "4");
+  await until("knappen for å slette", () => Boolean(lastNote("slett-knapp")));
+  // Knappen ligger nederst under «Mer». Siden rulles, og appen skriver da hvor knappen står.
+  adb("shell", "input", "swipe", "1280", "1300", "1280", "300", "400");
+  await sleep(2500);
+  shot("mer-slett");
+  // Nytt i 0.8: en voksen sletter appen herfra i ett grep. Beskyttelsen slås av, og Android spør en gang til.
+  tapMark("slett-knapp");
+  await until("spørsmålet om å slette", () => Boolean(lastNote("slett-bekreft")));
+  await sleep(800);
+  shot("slett-sporsmal");
+  tapMark("slett-bekreft");
+  await until("Androids side for sletting", () => /uninstall/i.test(screen()), 40);
+  if (overlay("Samtalebroa lås")) throw new Error("PIN-låsen la seg over slettingen den voksne selv ba om");
+  shot("android-slett");
+  tapMatch(/^ok$/i);
+  await until("at appen er slettet", () => !adb("shell", "pm", "list", "packages", PKG).includes(PKG), 60);
+  console.log("Slettet av en voksen fra appens egen side.");
 }
 
 async function main() {
@@ -347,7 +359,7 @@ async function main() {
     const crashed = adb("logcat", "-d", "-b", "crash");
     if (crashed.includes(PKG)) throw new Error(`Appen krasjet:\n${crashed}`);
     await releaseExtras();
-    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, veiviseren med hjelp, knapp til appens side og administratorbeskyttelse mot sletting.");
+    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, veiviseren med hjelp, knapp til appens side, administratorbeskyttelse mot sletting og sletting av en voksen fra appen.");
     return;
   }
 
