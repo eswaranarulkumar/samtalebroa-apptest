@@ -192,6 +192,91 @@ async function showOnTablet() {
   console.log("Vis på nettbrettet: bestått.");
 }
 
+/** Kaller databasen som den voksne i prøvekontoen. */
+async function asAdult() {
+  const call = async (path, body, token, method = "POST", extra = {}) => {
+    const answer = await fetch(DATA + path, {
+      method,
+      headers: { apikey: DATA_KEY, "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}), ...extra },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (!answer.ok) throw new Error(path + " svarte " + answer.status + ": " + (await answer.text()).slice(0, 200));
+    const text = await answer.text();
+    return text ? JSON.parse(text) : null;
+  };
+  const { access_token: token } = await call("/auth/v1/token?grant_type=password", { email: KONTO.epost, password: KONTO.passord });
+  if ((await call("/rest/v1/rpc/unlock_adult", { pin: "1234", adult_role: "parent" }, token)) !== "ok") throw new Error("Den voksne ble ikke låst opp");
+  return { call, token };
+}
+
+/** Nytt i 0.9: vekkeklokka. Nettbrettet sover, ringer til tiden, og barnet drar knappen og gjør morgenrutinen. */
+async function wakeUp() {
+  step("Vekkeklokke: en voksen stiller den tre minutter fram, og appen stiller den hos Android");
+  // Klokka på nettbrettet avgjør, ikke klokka her.
+  const [hour, minute] = adb("shell", "date", "+%H:%M").split(":").map(Number);
+  const total = (hour * 60 + minute + 3) % (24 * 60);
+  const time = String(Math.floor(total / 60)).padStart(2, "0") + ":" + String(total % 60).padStart(2, "0");
+  const { call, token } = await asAdult();
+  const made = await call("/rest/v1/alarms", {
+    child_id: KONTO.barn, at_time: time, weekdays: [1, 2, 3, 4, 5, 6, 7],
+    steps: [{ label: "Stå opp", symbol: "🛏️", image_path: null }],
+  }, token, "POST", { Prefer: "return=representation" });
+  const alarmId = made[0].id;
+  console.log("Vekkeklokka er stilt på " + time + " (nettbrettets klokke var " + hour + ":" + String(minute).padStart(2, "0") + ").");
+  // Barnesiden henter vekkeklokkene når den åpnes. Dagsplanen åpnes og lukkes, så forsiden lastes på nytt.
+  adb("logcat", "-c");
+  adb("shell", "am", "start", "-W", "-n", PKG + "/.Main");
+  await until("barnets forside", () => /Dagen min/.test(screen()), 60);
+  tapMatch(/Dagen min/);
+  await sleep(4000);
+  adb("shell", "input", "keyevent", "4");
+  await until("at appen har stilt vekkeklokka", () => notes().includes("vekking stilt " + time), 60);
+  await until("at tjenesten er på igjen", () => lastNote("tjeneste") === "på");
+
+  step("Vekkeklokke: nettbrettet sover med skjermen av, og våkner selv når det er tid");
+  adb("shell", "input", "keyevent", "3");
+  await sleep(1500);
+  adb("shell", "input", "keyevent", "223");
+  await sleep(3000);
+  if (!/mWakefulness=(Asleep|Dozing)/.test(adb("shell", "dumpsys", "power"))) console.log("NB: skjermen lot seg ikke slå av i emulatoren.");
+  await until("at vekkeklokka ringer", () => notes().includes("vekking ringer"), 240);
+  await until("at vekkingen vises", () => notes().includes("vekking vises"), 20);
+  await until("at lyden er på", () => notes().includes("vekking lyd på"), 20);
+  await until("at skjermen er slått på", () => /mWakefulness=Awake/.test(adb("shell", "dumpsys", "power")), 30);
+  let wake = "";
+  await until("bildet og knappen fra nettappen", () => {
+    wake = screen();
+    return /God morgen/.test(wake) && /Slå av vekkeklokka/.test(wake);
+  }, 60);
+  if (notes().includes("vekking uten nettapp")) throw new Error("Appen viste sin egen vekking, selv om nettappen kom fram");
+  shot("vekking-ringer");
+  // Tilbakeknappen slår ikke av vekkeklokka.
+  adb("shell", "input", "keyevent", "4");
+  await sleep(1500);
+  if (notes().includes("vekking lukket") || notes().includes("vekking lyd av")) throw new Error("Tilbakeknappen slo av vekkeklokka");
+
+  step("Vekkeklokke: barnet drar knappen, lyden stopper, og morgenrutinen kommer");
+  const handle = [...wake.matchAll(/<node [^>]*>/g)].map((m) => m[0]).find((n) => /Slå av vekkeklokka/.test(n));
+  const [x, y] = center(handle).map(Number);
+  adb("shell", "input", "swipe", String(x), String(y), String(x + 1400), String(y), "900");
+  await until("at vekkeklokka er slått av", () => notes().includes("vekking slått av"), 20);
+  await until("at lyden er av", () => notes().includes("vekking lyd av"), 20);
+  await until("første steg", () => /Stå opp/.test(screen()), 30);
+  shot("vekking-steg");
+  tapMatch(/Ferdig/);
+  await until("at rutinen er ferdig", () => /Du er klar/.test(screen()), 30);
+  shot("vekking-ferdig");
+  tapMatch(/^Ferdig$/);
+  await until("at vekkingen lukkes", () => notes().includes("vekking lukket"), 30);
+  // De voksne ser hvordan det gikk.
+  const runs = await call("/rest/v1/alarm_runs?alarm_id=eq." + alarmId + "&select=dismissed_at,steps_done,finished_at", undefined, token, "GET");
+  if (!runs[0]?.dismissed_at || !runs[0]?.finished_at || runs[0].steps_done !== 1) throw new Error("Forløpet ble ikke lagret riktig: " + JSON.stringify(runs));
+  // Neste vekking er stilt til samme tid i morgen, og vekkeklokka slås av før resten av prøven.
+  if (!notes().filter((line) => line === "vekking stilt " + time).length) throw new Error("Neste vekking ble ikke stilt");
+  await call("/rest/v1/alarms?id=eq." + alarmId, undefined, token, "DELETE");
+  console.log("Vekkeklokke: bestått.");
+}
+
 /** Det som er nytt i 0.4: knappen til appens side i Android, og administratorbeskyttelse mot sletting. */
 async function releaseExtras() {
   const openAdult = async () => {
@@ -324,7 +409,10 @@ async function main() {
     step("Appen viser samtalebroa.no");
     await until("innloggingssiden på samtalebroa.no", () => screen().includes("Logg inn"), 60);
     shot("nettappen");
-    if (KONTO) await showOnTablet();
+    if (KONTO) {
+      await showOnTablet();
+      await wakeUp();
+    }
   }
 
   // Skjermlesingen over slo av tjenesten et øyeblikk. Den skal komme tilbake av seg selv.
@@ -359,7 +447,7 @@ async function main() {
     const crashed = adb("logcat", "-d", "-b", "crash");
     if (crashed.includes(PKG)) throw new Error(`Appen krasjet:\n${crashed}`);
     await releaseExtras();
-    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, veiviseren med hjelp, knapp til appens side, administratorbeskyttelse mot sletting og sletting av en voksen fra appen.");
+    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, veiviseren med hjelp, knapp til appens side, administratorbeskyttelse mot sletting og sletting av en voksen fra appen." + (KONTO ? " Med prøvekonto: Vis på nettbrettet og vekkeklokke." : ""));
     return;
   }
 
