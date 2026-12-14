@@ -300,7 +300,34 @@ async function releaseExtras() {
   shot("veiviser-steg-1");
   // Den voksne prøver, men kommer tilbake uten at tilgangen er slått på: da åpnes hjelpen av seg selv.
   await until("knappen for tilgang", () => Boolean(lastNote("tilgang-knapp")));
+  // Nytt i 0.10: før Android-innstillingene åpnes første gang, forklarer appen hva tilgangen brukes til og ber om samtykke.
+  adb("logcat", "-c");
   tapMark("tilgang-knapp");
+  await until("samtykkeskjermen", () => notes().includes("samtykke vises"), 20);
+  await sleep(1000);
+  const consent = screen();
+  for (const text of ["Samtalebroa ber om tilgjengelighetstilgang", "Dette bruker appen tilgangen til", "Dette ser appen", "Dette gjør appen ikke"]) {
+    if (!consent.includes(text)) throw new Error("Samtykkeskjermen mangler: " + text);
+  }
+  if (focus().includes("settings") && !focus().includes(PKG)) throw new Error("Android-innstillingene ble åpnet før samtykket");
+  shot("samtykke");
+  // Knappene står nederst. Siden rulles, og appen skriver da hvor de står.
+  adb("shell", "input", "swipe", "1280", "1300", "1280", "300", "400");
+  await sleep(2000);
+  // «Nei takk» fører tilbake til veiviseren, uten at innstillingene åpnes.
+  tapMark("samtykke-nei");
+  await until("at den voksne sa nei", () => notes().includes("samtykke nei"), 20);
+  await sleep(1500);
+  if (focus().includes("com.android.settings")) throw new Error("Innstillingene ble åpnet selv om den voksne sa nei");
+  if (screen().includes("Det ble ikke slått på")) throw new Error("Et nei ble regnet som et forsøk");
+  await until("knappen for tilgang igjen", () => Boolean(lastNote("tilgang-knapp")));
+  tapMark("tilgang-knapp");
+  await until("samtykkeskjermen igjen", () => notes().filter((line) => line === "samtykke vises").length >= 2, 20);
+  await sleep(1000);
+  adb("shell", "input", "swipe", "1280", "1300", "1280", "300", "400");
+  await sleep(2000);
+  tapMark("samtykke-ja");
+  await until("at den voksne sa ja", () => notes().includes("samtykke ja"), 20);
   await until("Androids side for tilgjengelighet", () => focus().includes("settings") || focus().includes("Settings"), 30);
   adb("logcat", "-c");
   adb("shell", "input", "keyevent", "4");
@@ -447,7 +474,7 @@ async function main() {
     const crashed = adb("logcat", "-d", "-b", "crash");
     if (crashed.includes(PKG)) throw new Error(`Appen krasjet:\n${crashed}`);
     await releaseExtras();
-    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, veiviseren med hjelp, knapp til appens side, administratorbeskyttelse mot sletting og sletting av en voksen fra appen." + (KONTO ? " Med prøvekonto: Vis på nettbrettet og vekkeklokke." : ""));
+    console.log("\nBESTÅTT: installasjon, PIN-kode, samtalebroa.no i appen, sperre mot sletting, veiviseren med samtykke og hjelp, knapp til appens side, administratorbeskyttelse mot sletting og sletting av en voksen fra appen." + (KONTO ? " Med prøvekonto: Vis på nettbrettet og vekkeklokke." : ""));
     return;
   }
 
