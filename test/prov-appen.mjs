@@ -301,8 +301,9 @@ async function releaseExtras() {
   // Den voksne prøver, men kommer tilbake uten at tilgangen er slått på: da åpnes hjelpen av seg selv.
   await until("knappen for tilgang", () => Boolean(lastNote("tilgang-knapp")));
   // Nytt i 0.10: før Android-innstillingene åpnes første gang, forklarer appen hva tilgangen brukes til og ber om samtykke.
+  const [accessX, accessY] = lastNote("tilgang-knapp").split(" ");
   adb("logcat", "-c");
-  tapMark("tilgang-knapp");
+  adb("shell", "input", "tap", accessX, accessY);
   await until("samtykkeskjermen", () => notes().includes("samtykke vises"), 20);
   await sleep(1000);
   const consent = screen();
